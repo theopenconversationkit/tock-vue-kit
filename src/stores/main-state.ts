@@ -168,7 +168,7 @@ export const useMainStore = defineStore(MAIN_STORE_NAME, () => {
   async function handleBufferedResponse(
     response: Response,
     mainStoreInstance: ReturnType<typeof useMainStore>,
-  ): Promise<void> {
+  ): Promise<boolean> {
     let res;
     try {
       res = await response.json();
@@ -176,7 +176,7 @@ export const useMainStore = defineStore(MAIN_STORE_NAME, () => {
       console.log(error);
       abortStreamedResponse();
       notifyError();
-      return;
+      return false;
     }
 
     const metadata = res.metadata ?? {};
@@ -188,7 +188,7 @@ export const useMainStore = defineStore(MAIN_STORE_NAME, () => {
     // the streamed fragments included. The fragments are already merged in their bubble: skip them.
     if (!replaceActionId && sseFrames.some((frame) => frame !== null)) {
       handleLegacyStreamedResponse(res.responses, mainStoreInstance);
-      return;
+      return true;
     }
 
     const responseId: string | undefined =
@@ -224,6 +224,7 @@ export const useMainStore = defineStore(MAIN_STORE_NAME, () => {
     // No final message replaced the streamed text (explicit discard, redirection, empty answer): remove it
     if (streamed && !replaced) removeMessage(streamed);
     activeResponseId = null;
+    return true;
   }
 
   function handleLegacyStreamedResponse(
@@ -456,8 +457,8 @@ export const useMainStore = defineStore(MAIN_STORE_NAME, () => {
   async function sendUserMessage(
     message: string,
     addToHistory = true,
-  ): Promise<void> {
-    if (isLoading.value) return;
+  ): Promise<boolean> {
+    if (isLoading.value) return false;
     isLoading.value = true;
 
     try {
@@ -512,17 +513,19 @@ export const useMainStore = defineStore(MAIN_STORE_NAME, () => {
         console.log(error);
         abortStreamedResponse();
         notifyError();
-        return;
+        return false;
       }
 
       if (!query.ok) {
         console.log(query);
         abortStreamedResponse();
         notifyError();
-        return;
+        return false;
       }
 
-      await handleBufferedResponse(query, mainStoreInstance);
+      if (!(await handleBufferedResponse(query, mainStoreInstance))) {
+        return false;
+      }
 
       if (appOptions.localStorage.enabled) {
         let stateCopy = JSON.stringify(state.value);
@@ -552,6 +555,8 @@ export const useMainStore = defineStore(MAIN_STORE_NAME, () => {
 
         localStorage.setItem(getStorageKey(), stateCopy);
       }
+
+      return true;
     } finally {
       activeRequestId = null;
       activeResponseId = null;
@@ -560,15 +565,39 @@ export const useMainStore = defineStore(MAIN_STORE_NAME, () => {
     }
   }
 
-  function clearHistory(): void {
-    state.value.messages = [];
-    state.value.userId = forgeNewUserId(); // New userId = new session on the server side
-    closeEventSource();
-    finishedResponseIds.clear();
-    desyncedResponseIds.clear();
-    sseFrames = [];
+  function persistState(): void {
     if (appOptions.localStorage.enabled) {
       localStorage.setItem(getStorageKey(), JSON.stringify(state.value));
+    }
+  }
+
+  async function clearHistory(): Promise<void> {
+    // A pending response would land in the cleared history and the restart would be skipped
+    if (isLoading.value) return;
+
+    state.value.messages = [];
+    // The streamed bubbles are gone with the history: their ids must not outlive them
+    finishedResponseIds.clear();
+    desyncedResponseIds.clear();
+
+    const restartKeyword =
+      appOptions.preferences.questionBar.clearHistory.restartKeyword?.trim();
+    if (!restartKeyword) {
+      state.value.userId = forgeNewUserId(); // New userId = new session on the server side
+      closeEventSource(); // The SSE channel is keyed by userId
+      persistState();
+      return;
+    }
+
+    persistState();
+    // The bot starts a new dialog and keeps the user (analytics, consents...)
+    const restarted = await sendUserMessage(restartKeyword, false);
+    if (!restarted) {
+      // Fall back to a new userId to guarantee a fresh conversation on the server side
+      state.value.messages = [];
+      state.value.userId = forgeNewUserId();
+      closeEventSource();
+      persistState();
     }
   }
 
